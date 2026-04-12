@@ -123,10 +123,10 @@ def _reanalyze_submenu(posts: List[BlogPost], session: ScrapingSession) -> Optio
     Lets the user pick which analysis phase(s) to run, or go back.
 
     Returns:
-        'all'       – run summarization + trait extraction
-        'summarize' – run summarization only
-        'traits'    – run trait extraction only
-        None        – user chose to go back to the previous menu
+        'all'       - run summarization + trait extraction
+        'summarize' - run summarization only
+        'traits'    - run trait extraction only
+        None        - user chose to go back to the previous menu
     """
     print("\n" + "=" * 60)
     print("RE-ANALYZE EXISTING DATA")
@@ -439,7 +439,7 @@ def _handle_existing_session_workflow(
                 posts, session = _load_scraping_session(session_file)
                 phase = _reanalyze_submenu(posts, session)
                 if phase is None:
-                    # User chose 'Back' — loop back to the parent menu
+                    # User chose 'Back' - loop back to the parent menu
                     continue
                 return posts, session, phase
             elif choice == '2':
@@ -484,7 +484,7 @@ def _handle_existing_session_workflow(
                 posts, session = _load_scraping_session(session_file)
                 phase = _reanalyze_submenu(posts, session)
                 if phase is None:
-                    # User chose 'Back' — loop back to the parent menu
+                    # User chose 'Back' - loop back to the parent menu
                     continue
                 return posts, session, phase
             elif choice == '3':
@@ -507,7 +507,7 @@ def _handle_existing_session_workflow(
 
 
 def main():
-    """Main pipeline: Scrape → Summarize → Extract Traits."""
+    """Main pipeline: Scrape -> Summarize -> Extract Traits."""
     
     parser = argparse.ArgumentParser(description='BScraper: Blog Analysis Pipeline')
     parser.add_argument('--verbose', action='store_true', help='Enable verbose logging')
@@ -741,11 +741,26 @@ def main():
         # Aggregate
         aggregator = ContentAggregator()
         aggregated, quiz_questions = aggregator.aggregate(unique_posts)
+
+        # Extract the text_clear posts that were actually aggregated (same filter as aggregator).
+        # These are passed directly to the AI phases for post-boundary chunking.
+        text_clear_posts = [
+            p for p in unique_posts
+            if p.content_type == 'text_clear'
+        ]
+        # Fallback: if no text_clear posts exist, use quiz_questions (mirrors aggregator logic)
+        if not text_clear_posts:
+            text_clear_posts = [p for p in unique_posts if p.content_type == 'quiz_question']
         
         logger.info(f"Raw content: {len(aggregated.raw_text)} characters")
         logger.info(f"Unique tags: {len(aggregated.unique_tags)}")
         logger.info(f"Quiz questions saved: {len(quiz_questions)}")
+        logger.info(f"Posts available for AI phases: {len(text_clear_posts)}")
         
+        # Read chunking config (single parameter shared by summarizer and trait extractor)
+        max_chars_per_chunk = summarizer_config.get('max_chars_per_chunk', 40000)
+        chunk_summary_words = summarizer_config.get('chunk_summary_words', 200)
+
         # Initialize Ollama (needed by both summarization and traits phases)
         ollama_client = OllamaClient(
             base_url=summarizer_config.get('ollama_url', 'http://localhost:11434'),
@@ -767,12 +782,18 @@ def main():
             
             summarizer = EssaySummarizer(
                 ollama_client=ollama_client,
-                target_words=output_config.get('essay_word_count', 750)
+                target_words=output_config.get('essay_word_count', 750),
+                max_chars_per_chunk=max_chars_per_chunk,
+                chunk_summary_words=chunk_summary_words,
             )
             
-            essay = summarizer.summarize(aggregated.raw_text, list(aggregated.unique_tags))
+            # Pass post list directly so chunking can split at post boundaries
+            essay = summarizer.summarize(
+                posts=text_clear_posts,
+                tags=list(aggregated.unique_tags),
+            )
             
-            # Save essay — explicitly UTF-8 to handle any Unicode characters in AI output
+            # Save essay - explicitly UTF-8 to handle any Unicode characters in AI output
             essay_path = Path(output_config.get('essay_file', 'output/essay.txt'))
             essay_path.parent.mkdir(parents=True, exist_ok=True)
             essay_path.write_text(essay, encoding='utf-8')
@@ -790,12 +811,14 @@ def main():
                 ollama_client=ollama_client,
                 base_traits=traits_config.get('base_traits', []),
                 custom_traits=traits_config.get('custom_traits', []),
-                confidence_threshold=confidence_threshold
+                confidence_threshold=confidence_threshold,
+                max_chars_per_chunk=max_chars_per_chunk,
             )
             
+            # Pass post list directly so chunking can split at post boundaries
             trait_extractor.generate_traits_from_content(
-                raw_content=aggregated.raw_text,
-                tags=list(aggregated.unique_tags)
+                posts=text_clear_posts,
+                tags=list(aggregated.unique_tags),
             )
             
             traits = trait_extractor.extract_traits()
@@ -808,7 +831,7 @@ def main():
                 'expected_total': traits_config.get('total_count', 20)
             }
             
-            # Save traits — explicitly UTF-8 to handle any Unicode characters in AI output
+            # Save traits - explicitly UTF-8 to handle any Unicode characters in AI output
             traits_path = Path(output_config.get('traits_file', 'output/traits.json'))
             traits_path.parent.mkdir(parents=True, exist_ok=True)
             traits_path.write_text(json.dumps(traits_output, indent=2, ensure_ascii=False), encoding='utf-8')
@@ -820,7 +843,7 @@ def main():
         logger.info("=" * 60)
         logger.info(f"Processed {len(unique_posts)} unique posts")
         if essay is not None:
-            logger.info(f"Generated {output_config.get('essay_word_count', 750)}-word essay")
+            logger.info(f"Generated essay ({chunk_summary_words} words/chunk target, {max_chars_per_chunk} chars/chunk limit)")
         if traits:
             logger.info(f"Identified {len(traits)} personality traits")
         
@@ -830,6 +853,8 @@ def main():
                 'ollama_model': summarizer_config.get('ollama_model'),
                 'essay_word_count': output_config.get('essay_word_count'),
                 'traits_confidence_threshold': output_config.get('traits_confidence_threshold'),
+                'max_chars_per_chunk': max_chars_per_chunk,
+                'chunk_summary_words': chunk_summary_words,
                 'scraped_at': scraping_session.created_at.isoformat() if scraping_session else None,
                 'analyzed_at': datetime.now().isoformat()
             }
