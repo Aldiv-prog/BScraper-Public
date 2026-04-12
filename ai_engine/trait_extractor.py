@@ -6,6 +6,8 @@ import re
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field
 from ai_engine.ollama_client import OllamaClient
+from scraper.models import BlogPost
+from utils.chunker import chunk_posts, posts_to_text
 from utils.exceptions import OllamaError
 from utils.logger import setup_logger
 
@@ -37,29 +39,41 @@ def _write_raw_log(response_text: str, label: str = "RESPONSE") -> None:
 
 
 class PersonalityTraitExtractor:
-    """Extracts personality traits from essay content."""
+    """Extracts personality traits from blog post content.
+
+    Chunking strategy
+    -----------------
+    When the supplied posts exceed *max_chars_per_chunk* characters in total,
+    the list is split into sub-lists at post boundaries.  Each chunk is sent to
+    Ollama independently.  The resulting trait lists are then **merged by trait
+    name**: for any trait that appears in multiple chunks, the entry with the
+    highest confidence is kept.  This ensures no information is lost across
+    chunk boundaries while keeping each Ollama call well within context limits.
+    """
 
     def __init__(
         self,
         ollama_client: OllamaClient,
         base_traits: List[str],
         custom_traits: List[str],
-        confidence_threshold: int = 50
+        confidence_threshold: int = 50,
+        max_chars_per_chunk: int = 40000,
     ):
         """
-        Initialize trait extractor.
-
         Args:
-            ollama_client: Ollama client instance
-            base_traits: List of base psychological traits to evaluate
-            custom_traits: List of custom traits to evaluate
-            confidence_threshold: Minimum confidence to include trait (0-100)
+            ollama_client:        Ollama client instance.
+            base_traits:          Base psychological traits to evaluate.
+            custom_traits:        Custom traits to evaluate.
+            confidence_threshold: Minimum confidence to include trait (0-100).
+            max_chars_per_chunk:  Soft character ceiling per chunk.  Splitting
+                                  always happens at a post boundary.
         """
         self.ollama = ollama_client
         self.base_traits = base_traits
         self.custom_traits = custom_traits
         self.all_traits = base_traits + custom_traits
         self.confidence_threshold = confidence_threshold
+        self.max_chars_per_chunk = max_chars_per_chunk
         # In-memory store set by generate_traits_from_content(); read by extract_traits()
         self._last_traits: Optional[List[Dict[str, Any]]] = None
 
@@ -69,96 +83,77 @@ class PersonalityTraitExtractor:
 
     def generate_traits_from_content(
         self,
-        raw_content: str,
-        tags: List[str]
+        posts: List[BlogPost],
+        tags: List[str],
     ) -> None:
         """
-        Generate personality traits from raw blog content.
+        Generate personality traits from a list of BlogPost objects.
 
-        Uses Ollama's structured JSON format mode so the model is constrained
-        to emit valid JSON directly.  The raw response is always written to
-        logs/ai_engine_trait_response_raw.txt for debugging.  On a
-        JSONDecodeError the raw response is logged and a single retry is
-        attempted before the chunk is skipped.
+        Posts are split into chunks at post boundaries so that each Ollama call
+        stays under *max_chars_per_chunk* characters.  Results from all chunks
+        are merged before storage.
+
+        The raw response for every chunk is appended to
+        logs/ai_engine_trait_response_raw.txt for debugging.
 
         Parsed & validated traits are stored in self._last_traits so that
         extract_traits() can retrieve them without a file round-trip.
 
         Args:
-            raw_content: Raw aggregated blog content
-            tags: List of blog tags for context
+            posts: Ordered list of text_clear BlogPost objects.
+            tags:  Global tag list for context.
         """
-        traits_list = "\n".join(f"- {t}" for t in self.all_traits)
-        tags_str = ", ".join(tags) if tags else "no tags"
-
-        prompt = f"""Analyze this blog content and identify personality traits present in the author.
-
-BLOG CONTENT:
-{raw_content}
-
-TAGS: {tags_str}
-
-TRAITS TO EVALUATE:
-{traits_list}
-
-TASK:
-From the traits list above, identify the TOP {min(len(self.all_traits), 20)} traits that best describe the author based on the content and tags.
-
-Return a JSON object with this exact structure:
-{{
-  "traits": [
-    {{
-      "name": "Trait Name",
-      "confidence": 85,
-      "evidence": "brief explanation",
-      "quote": "direct quote from content"
-    }}
-  ]
-}}
-
-Rules:
-- confidence is an integer from 0 to 100
-- Return ONLY the JSON object, nothing else"""
-
-        system_prompt = (
-            "You are an expert psychologist and personality analyst. "
-            "You excel at identifying psychological traits from written content with nuance and accuracy. "
-            "Provide balanced, evidence-based trait assessments. "
-            "Always cite direct evidence from the text. "
-            "Return ONLY valid JSON matching the requested schema."
-        )
-
-        logger.info(
-            f"Generating traits via Ollama (JSON format mode) for {len(self.all_traits)} traits..."
-        )
-
         self._last_traits = None  # reset before new generation
 
-        response_text = self.ollama.generate(
-            prompt=prompt,
-            system_prompt=system_prompt,
-            temperature=0.2,
-            top_p=0.9,
-            use_json_format=True,
+        tags_str = ", ".join(tags) if tags else "no tags"
+        chunks = chunk_posts(posts, self.max_chars_per_chunk)
+        total_chars = sum(len(p.content) for p in posts)
+
+        logger.info(
+            f"Generating traits via Ollama (JSON format mode) for {len(self.all_traits)} traits | "
+            f"{len(posts)} posts | {total_chars} chars | {len(chunks)} chunk(s)"
         )
 
-        # Always persist raw response for debugging
-        _write_raw_log(response_text, label="NEW RESPONSE")
-        logger.info(f"Raw trait response written to {RAW_LOG_PATH}")
+        all_chunk_traits: List[Dict[str, Any]] = []
 
-        # Parse immediately — no file round-trip needed
-        parsed = self._parse_json_response(response_text, allow_retry=True)
-        if parsed is not None:
-            self._last_traits = parsed
+        for i, chunk in enumerate(chunks, 1):
+            raw_text, _ = posts_to_text(chunk)
+            chunk_chars = len(raw_text)
             logger.info(
-                f"Stored {len(parsed)} parsed traits in memory (above threshold: "
-                f"{sum(1 for t in parsed if t['confidence'] >= self.confidence_threshold)})"
+                f"Traits chunk {i}/{len(chunks)} | {len(chunk)} posts | {chunk_chars} chars"
             )
-        else:
+
+            response_text = self.ollama.generate(
+                prompt=self._build_prompt(raw_text, tags_str),
+                system_prompt=self._system_prompt(),
+                temperature=0.2,
+                top_p=0.9,
+                use_json_format=True,
+            )
+
+            _write_raw_log(response_text, label=f"CHUNK {i}/{len(chunks)}")
+            logger.info(f"Raw trait response (chunk {i}) written to {RAW_LOG_PATH}")
+
+            parsed = self._parse_json_response(response_text, allow_retry=True)
+            if parsed is not None:
+                all_chunk_traits.extend(parsed)
+                logger.info(f"Chunk {i}: parsed {len(parsed)} traits")
+            else:
+                logger.warning(f"Chunk {i}: could not parse traits; skipping chunk.")
+
+        if not all_chunk_traits:
             logger.warning(
-                "generate_traits_from_content: could not parse a valid trait list; "
-                "extract_traits() will attempt file-based fallback."
+                "generate_traits_from_content: no traits could be parsed from any chunk."
             )
+            return
+
+        merged = self._merge_traits(all_chunk_traits)
+        self._last_traits = merged
+        above = sum(1 for t in merged if t['confidence'] >= self.confidence_threshold)
+        logger.info(
+            f"Stored {len(merged)} merged traits in memory "
+            f"(above threshold {self.confidence_threshold}: {above})"
+        )
 
     def extract_traits(self) -> List[Dict[str, Any]]:
         """
@@ -169,7 +164,7 @@ Rules:
         _last_traits is not available (backward compatibility).
 
         Returns:
-            List of trait dicts with name, confidence, evidence, quote
+            List of trait dicts with name, confidence, evidence, quote.
         """
         if self._last_traits is not None:
             filtered = [
@@ -208,6 +203,75 @@ Rules:
         return filtered
 
     # ------------------------------------------------------------------
+    # Prompt helpers
+    # ------------------------------------------------------------------
+
+    def _build_prompt(self, raw_content: str, tags_str: str) -> str:
+        traits_list = "\n".join(f"- {t}" for t in self.all_traits)
+        return (
+            f"Analyze this blog content and identify personality traits present in the author.\n\n"
+            f"BLOG CONTENT:\n{raw_content}\n\n"
+            f"TAGS: {tags_str}\n\n"
+            f"TRAITS TO EVALUATE:\n{traits_list}\n\n"
+            f"TASK:\n"
+            f"From the traits list above, identify the TOP {min(len(self.all_traits), 20)} traits "
+            f"that best describe the author based on the content and tags.\n\n"
+            'Return a JSON object with this exact structure:\n'
+            '{\n'
+            '  "traits": [\n'
+            '    {\n'
+            '      "name": "Trait Name",\n'
+            '      "confidence": 85,\n'
+            '      "evidence": "brief explanation",\n'
+            '      "quote": "direct quote from content"\n'
+            '    }\n'
+            '  ]\n'
+            '}\n\n'
+            'Rules:\n'
+            '- confidence is an integer from 0 to 100\n'
+            '- Return ONLY the JSON object, nothing else'
+        )
+
+    @staticmethod
+    def _system_prompt() -> str:
+        return (
+            "You are an expert psychologist and personality analyst. "
+            "You excel at identifying psychological traits from written content with nuance and accuracy. "
+            "Provide balanced, evidence-based trait assessments. "
+            "Always cite direct evidence from the text. "
+            "Return ONLY valid JSON matching the requested schema."
+        )
+
+    # ------------------------------------------------------------------
+    # Merge helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _merge_traits(
+        traits: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """
+        Merge trait entries from multiple chunks.
+
+        For each unique trait name, keep the entry with the **highest
+        confidence**.  The resulting list is sorted by confidence descending.
+
+        Args:
+            traits: Flat list of trait dicts, possibly from multiple chunks.
+
+        Returns:
+            Deduplicated and sorted list of trait dicts.
+        """
+        best: Dict[str, Dict[str, Any]] = {}
+        for t in traits:
+            name = t['name'].strip()
+            if name not in best or t['confidence'] > best[name]['confidence']:
+                best[name] = t
+        merged = sorted(best.values(), key=lambda x: x['confidence'], reverse=True)
+        logger.info(f"_merge_traits: {len(traits)} -> {len(merged)} unique traits after merge")
+        return merged
+
+    # ------------------------------------------------------------------
     # Primary JSON parser (format:json path)
     # ------------------------------------------------------------------
 
@@ -220,16 +284,15 @@ Rules:
         Parse a response that was requested with format:json.
 
         Attempts json.loads() directly.  On JSONDecodeError, logs the raw
-        response and retries once via Ollama before giving up.
+        response and falls back to the legacy parsers before giving up.
 
         Args:
-            response_text: Raw text returned by Ollama
-            allow_retry: Whether a single retry is permitted on parse failure
+            response_text: Raw text returned by Ollama.
+            allow_retry:   Whether a legacy-parser fallback is permitted.
 
         Returns:
-            List of validated trait dicts, or None if parsing failed entirely
+            List of validated trait dicts, or None if parsing failed entirely.
         """
-        # Strip accidental markdown fences (some models add them despite format:json)
         cleaned = re.sub(r'```[\w]*\n?', '', response_text).strip()
         cleaned = re.sub(r'```', '', cleaned).strip()
 
@@ -241,13 +304,6 @@ Rules:
             _write_raw_log(response_text, label="PARSE FAILURE")
 
             if allow_retry:
-                logger.info("Retrying Ollama call once after JSON parse failure...")
-                # We need to re-issue the generate call; however _parse_json_response
-                # does not hold the prompt.  We signal the caller to retry by returning
-                # a sentinel — the caller (generate_traits_from_content) already has the
-                # prompt and handles the retry loop.  Here we attempt a best-effort
-                # recovery using the legacy parsers instead, which avoids an extra
-                # network call from inside the parser.
                 traits = self._parse_response(response_text)
                 if traits:
                     logger.info(
@@ -261,20 +317,7 @@ Rules:
             return None
 
     def _validate_traits_data(self, data: Any) -> List[Dict[str, Any]]:
-        """
-        Validate parsed JSON data against TraitModel schema.
-
-        Accepts both {"traits": [...]} and a bare list.
-
-        Args:
-            data: Parsed JSON (dict or list)
-
-        Returns:
-            List of validated trait dicts
-
-        Raises:
-            ValueError: If data structure is not recognised
-        """
+        """Validate parsed JSON data against TraitModel schema."""
         if isinstance(data, list):
             traits_data = data
         elif isinstance(data, dict) and "traits" in data:
@@ -382,21 +425,7 @@ Rules:
         return json_str
 
     def _parse_response(self, response_text: str) -> List[Dict[str, Any]]:
-        """
-        Legacy multi-strategy response parser (used as fallback).
-
-        Tries, in order:
-        1. Simple TRAIT:/CONFIDENCE:/EVIDENCE:/QUOTE: text format
-        2. Direct regex extraction of JSON-like trait objects
-        3. Full JSON extraction + sanitisation + Pydantic validation
-        4. Regex extraction from raw text
-
-        Args:
-            response_text: Raw response from Ollama
-
-        Returns:
-            List of parsed trait dictionaries
-        """
+        """Legacy multi-strategy response parser (used as fallback)."""
         response_text = re.sub(r'```\w*\n?', '', response_text)
         response_text = re.sub(r'```', '', response_text)
 
