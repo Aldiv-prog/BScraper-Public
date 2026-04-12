@@ -761,6 +761,9 @@ def main():
         max_chars_per_chunk = summarizer_config.get('max_chars_per_chunk', 40000)
         chunk_summary_words = summarizer_config.get('chunk_summary_words', 200)
 
+        # Read traits_per_chunk from traits config section
+        traits_per_chunk = traits_config.get('traits_per_chunk', 10)
+
         # Initialize Ollama (needed by both summarization and traits phases)
         ollama_client = OllamaClient(
             base_url=summarizer_config.get('ollama_url', 'http://localhost:11434'),
@@ -813,6 +816,7 @@ def main():
                 custom_traits=traits_config.get('custom_traits', []),
                 confidence_threshold=confidence_threshold,
                 max_chars_per_chunk=max_chars_per_chunk,
+                traits_per_chunk=traits_per_chunk,
             )
             
             # Pass post list directly so chunking can split at post boundaries
@@ -855,6 +859,7 @@ def main():
                 'traits_confidence_threshold': output_config.get('traits_confidence_threshold'),
                 'max_chars_per_chunk': max_chars_per_chunk,
                 'chunk_summary_words': chunk_summary_words,
+                'traits_per_chunk': traits_per_chunk,
                 'scraped_at': scraping_session.created_at.isoformat() if scraping_session else None,
                 'analyzed_at': datetime.now().isoformat()
             }
