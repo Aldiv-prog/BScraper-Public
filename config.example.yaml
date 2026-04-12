@@ -16,12 +16,30 @@ summarizer:
   # Ollama model settings
   ollama_url: "http://localhost:11434"
   ollama_model: "gemma-3-4b-it-uncensored-v2-gguf:q5_k_m"
-  # Timeout for Ollama requests (seconds)
+  # Timeout for Ollama requests (seconds).
+  # With chunking enabled each individual Ollama call is much smaller, so
+  # 120s is usually plenty even for large blogs.  Increase only if your
+  # hardware is slow or the model is very large.
   timeout: 120
+
+  # ── Chunking settings (shared by summarizer AND trait extractor) ──────────
+  # Maximum characters per chunk.  Splitting always occurs at a post boundary
+  # so the actual chunk size may be slightly larger when a single post exceeds
+  # this limit (the post is kept whole rather than truncated).
+  # Recommended: 30000–50000 for a 4B model; raise for larger context windows.
+  max_chars_per_chunk: 40000
+
+  # Word-count target for each per-chunk partial summary (summarizer only).
+  # When the blog is large enough to require multiple chunks, each chunk
+  # produces one partial summary of approximately this many words.  The partial
+  # summaries are concatenated (with a --- separator) to form the final essay.
+  # NOTE: A second-pass synthesis over the partial summaries is planned as a
+  # future enhancement but is not implemented yet.
+  chunk_summary_words: 200
 
 output:
   # Essay generation settings
-  essay_word_count: 750  # 500-1000 range recommended
+  essay_word_count: 750  # 500-1000 range recommended (used for single-chunk runs)
   essay_file: "output/essay.txt"
   
   # Personality traits inference settings
