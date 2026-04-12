@@ -45,10 +45,15 @@ class PersonalityTraitExtractor:
     -----------------
     When the supplied posts exceed *max_chars_per_chunk* characters in total,
     the list is split into sub-lists at post boundaries.  Each chunk is sent to
-    Ollama independently.  The resulting trait lists are then **merged by trait
-    name**: for any trait that appears in multiple chunks, the entry with the
-    highest confidence is kept.  This ensures no information is lost across
-    chunk boundaries while keeping each Ollama call well within context limits.
+    Ollama independently and is asked to return at most *traits_per_chunk*
+    traits (default 10).  Keeping the per-chunk output small reduces the number
+    of JSON tokens the model must generate per call, which dramatically lowers
+    inference time and timeout risk.
+
+    The resulting trait lists are then **merged by trait name**: for any trait
+    that appears in multiple chunks, the entry with the highest confidence is
+    kept.  This ensures no information is lost across chunk boundaries while
+    keeping each Ollama call well within context and time limits.
     """
 
     def __init__(
@@ -58,6 +63,7 @@ class PersonalityTraitExtractor:
         custom_traits: List[str],
         confidence_threshold: int = 50,
         max_chars_per_chunk: int = 40000,
+        traits_per_chunk: int = 10,
     ):
         """
         Args:
@@ -67,6 +73,12 @@ class PersonalityTraitExtractor:
             confidence_threshold: Minimum confidence to include trait (0-100).
             max_chars_per_chunk:  Soft character ceiling per chunk.  Splitting
                                   always happens at a post boundary.
+            traits_per_chunk:     Maximum number of traits to request from
+                                  Ollama per chunk.  Lower values produce
+                                  shorter JSON output and faster inference.
+                                  The merge step combines results across chunks
+                                  so the final trait set is not limited to this
+                                  number.  Default: 10.
         """
         self.ollama = ollama_client
         self.base_traits = base_traits
@@ -74,6 +86,7 @@ class PersonalityTraitExtractor:
         self.all_traits = base_traits + custom_traits
         self.confidence_threshold = confidence_threshold
         self.max_chars_per_chunk = max_chars_per_chunk
+        self.traits_per_chunk = traits_per_chunk
         # In-memory store set by generate_traits_from_content(); read by extract_traits()
         self._last_traits: Optional[List[Dict[str, Any]]] = None
 
@@ -90,8 +103,9 @@ class PersonalityTraitExtractor:
         Generate personality traits from a list of BlogPost objects.
 
         Posts are split into chunks at post boundaries so that each Ollama call
-        stays under *max_chars_per_chunk* characters.  Results from all chunks
-        are merged before storage.
+        stays under *max_chars_per_chunk* characters.  Each chunk asks for at
+        most *traits_per_chunk* traits.  Results from all chunks are merged
+        before storage.
 
         The raw response for every chunk is appended to
         logs/ai_engine_trait_response_raw.txt for debugging.
@@ -111,7 +125,8 @@ class PersonalityTraitExtractor:
 
         logger.info(
             f"Generating traits via Ollama (JSON format mode) for {len(self.all_traits)} traits | "
-            f"{len(posts)} posts | {total_chars} chars | {len(chunks)} chunk(s)"
+            f"{len(posts)} posts | {total_chars} chars | {len(chunks)} chunk(s) | "
+            f"{self.traits_per_chunk} traits/chunk"
         )
 
         all_chunk_traits: List[Dict[str, Any]] = []
@@ -120,7 +135,8 @@ class PersonalityTraitExtractor:
             raw_text, _ = posts_to_text(chunk)
             chunk_chars = len(raw_text)
             logger.info(
-                f"Traits chunk {i}/{len(chunks)} | {len(chunk)} posts | {chunk_chars} chars"
+                f"Traits chunk {i}/{len(chunks)} | {len(chunk)} posts | {chunk_chars} chars | "
+                f"requesting top {self.traits_per_chunk} traits"
             )
 
             response_text = self.ollama.generate(
@@ -208,27 +224,31 @@ class PersonalityTraitExtractor:
 
     def _build_prompt(self, raw_content: str, tags_str: str) -> str:
         traits_list = "\n".join(f"- {t}" for t in self.all_traits)
+        # Cap requested traits to traits_per_chunk so output JSON stays small
+        requested = min(len(self.all_traits), self.traits_per_chunk)
         return (
             f"Analyze this blog content and identify personality traits present in the author.\n\n"
             f"BLOG CONTENT:\n{raw_content}\n\n"
             f"TAGS: {tags_str}\n\n"
             f"TRAITS TO EVALUATE:\n{traits_list}\n\n"
             f"TASK:\n"
-            f"From the traits list above, identify the TOP {min(len(self.all_traits), 20)} traits "
-            f"that best describe the author based on the content and tags.\n\n"
+            f"From the traits list above, identify the TOP {requested} traits "
+            f"most strongly evidenced in this specific content chunk.\n\n"
             'Return a JSON object with this exact structure:\n'
             '{\n'
             '  "traits": [\n'
             '    {\n'
             '      "name": "Trait Name",\n'
             '      "confidence": 85,\n'
-            '      "evidence": "brief explanation",\n'
-            '      "quote": "direct quote from content"\n'
+            '      "evidence": "brief explanation (max 20 words)",\n'
+            '      "quote": "short direct quote (max 15 words)"\n'
             '    }\n'
             '  ]\n'
             '}\n\n'
             'Rules:\n'
             '- confidence is an integer from 0 to 100\n'
+            '- evidence must be brief (max 20 words)\n'
+            '- quote must be short (max 15 words), taken verbatim from the content\n'
             '- Return ONLY the JSON object, nothing else'
         )
 

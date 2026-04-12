@@ -16,11 +16,11 @@ summarizer:
   # Ollama model settings
   ollama_url: "http://localhost:11434"
   ollama_model: "gemma-3-4b-it-uncensored-v2-gguf:q5_k_m"
-  # Timeout for Ollama requests (seconds).
-  # With chunking enabled each individual Ollama call is much smaller, so
-  # 120s is usually plenty even for large blogs.  Increase only if your
-  # hardware is slow or the model is very large.
-  timeout: 120
+  # Timeout (seconds) for each individual Ollama call.
+  # With chunking, each call covers only one chunk so 120s is usually enough
+  # for summarization.  Trait extraction generates more output tokens (JSON)
+  # so you may need 300s on slower hardware / larger models.
+  timeout: 300
 
   # ── Chunking settings (shared by summarizer AND trait extractor) ──────────
   # Maximum characters per chunk.  Splitting always occurs at a post boundary
@@ -50,6 +50,13 @@ traits:
   # Total number of traits to identify
   total_count: 20
   
+  # Maximum traits to request from Ollama per chunk.
+  # Requesting fewer traits per chunk means shorter JSON output, faster
+  # inference, and lower timeout risk.  The merge step combines results across
+  # all chunks so the final trait set is not limited to this number.
+  # Recommended: 8-12.  Default: 10.
+  traits_per_chunk: 10
+
   # Base psychological traits (10 fixed)
   base_traits:
     - "Dominance Orientation"
